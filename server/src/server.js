@@ -1,49 +1,16 @@
 
 const http = require("node:http");
 const crypto = require("node:crypto");
-const WebSocket = require("ws");
-
-
-const http = require("node:http");
-const crypto = require("node:crypto");
 
 const config = require("./config");
 const storage = require("./storage");
 const websocket = require("./websocket");
+const routes = require("./routes");
 
 const TOKEN_SECRET = process.env.HTM_TOKEN_SECRET || "";
 
-const server = http.createServer((req, res) => {
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-
-  if (req.method === "GET" && req.url === "/health") {
-    res.writeHead(200);
-    return res.end(JSON.stringify({
-      app: config.appName,
-      version: config.version,
-      status: "online",
-      connections: websocket.getOnlineCount()
-    }));
-  }
-
-  if (req.method === "GET" && req.url === "/") {
-    res.writeHead(200);
-    return res.end(JSON.stringify({
-      name: config.appName,
-      version: config.version,
-      message: "HTM Server is running"
-    }));
-  }
-
-  res.writeHead(404);
-  res.end(JSON.stringify({
-    error: "NOT_FOUND"
-  }));
-});
-
 function verifyToken(request) {
-  if (!TOKEN_SECRET || TOKEN_SECRET.length < 32) {
+  if (TOKEN_SECRET.length < 32) {
     throw new Error("TOKEN_SECRET_NOT_CONFIGURED");
   }
 
@@ -54,8 +21,7 @@ function verifyToken(request) {
     throw new Error("MISSING_TOKEN");
   }
 
-  const token = match[1];
-  const parts = token.split(".");
+  const parts = match[1].split(".");
 
   if (parts.length !== 2) {
     throw new Error("INVALID_TOKEN");
@@ -102,11 +68,12 @@ function verifyToken(request) {
 
 async function authenticate(request) {
   const userId = verifyToken(request);
-
   const users = await storage.readData("users");
 
   const user = users.find(
-    item => item.id === userId && item.status === "ACTIVE"
+    item =>
+      item.id === userId &&
+      item.status === "ACTIVE"
   );
 
   if (!user) {
@@ -116,10 +83,69 @@ async function authenticate(request) {
   return user.id;
 }
 
+const server = http.createServer(async (req, res) => {
+  try {
+    const handled = await routes.handleApi(req, res);
+
+    if (handled) return;
+
+    res.setHeader(
+      "Content-Type",
+      "application/json; charset=utf-8"
+    );
+
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    if (req.method === "GET" && req.url === "/health") {
+      res.writeHead(200);
+
+      return res.end(JSON.stringify({
+        app: config.appName,
+        version: config.version,
+        status: "online",
+        connections: websocket.getOnlineCount()
+      }));
+    }
+
+    if (req.method === "GET" && req.url === "/") {
+      res.writeHead(200);
+
+      return res.end(JSON.stringify({
+        name: config.appName,
+        version: config.version,
+        message: "HTM Server is running"
+      }));
+    }
+
+    res.writeHead(404);
+    res.end(JSON.stringify({
+      error: "NOT_FOUND"
+    }));
+
+  } catch (error) {
+    console.error("[HTM HTTP]", error);
+
+    if (!res.headersSent) {
+      res.writeHead(500, {
+        "Content-Type": "application/json"
+      });
+    }
+
+    if (!res.destroyed) {
+      res.end(JSON.stringify({
+        error: "INTERNAL_SERVER_ERROR"
+      }));
+    }
+  }
+});
+
 async function startServer() {
   await storage.initializeStorage();
 
-  websocket.initializeWebSocket(server, authenticate);
+  websocket.initializeWebSocket(
+    server,
+    authenticate
+  );
 
   server.listen(config.port, config.host, () => {
     console.log("--------------------------------");
@@ -127,14 +153,19 @@ async function startServer() {
     console.log("--------------------------------");
     console.log("Version:", config.version);
     console.log("Environment:", config.environment);
-    console.log("Address:", config.host);
     console.log("Port:", config.port);
     console.log("Health: /health");
+    console.log("Auth API: /api/auth");
     console.log("--------------------------------");
   });
 }
 
+let shuttingDown = false;
+
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
   console.log("[HTM] Shutting down...");
 
   websocket.shutdownWebSocket();
@@ -149,6 +180,10 @@ function shutdown() {
   }, 10000).unref();
 }
 
+server.on("error", error => {
+  console.error("[HTM] Server error:", error);
+});
+
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
@@ -160,3 +195,4 @@ startServer().catch(error => {
   console.error("[HTM] Startup failed:", error);
   process.exit(1);
 });
+    
