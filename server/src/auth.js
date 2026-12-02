@@ -1,33 +1,17 @@
 
 const crypto = require("node:crypto");
 const storage = require("./storage");
-const emailService = require("./email");
 
-const OTP_TTL = 5 * 60 * 1000;
-const MAX_ATTEMPTS = 5;
-const RESEND_DELAY = 60 * 1000;
 const TOKEN_TTL = 7 * 24 * 60 * 60;
 
-const pendingOtps = new Map();
+const USERNAME_PATTERN = /^[a-z][a-z0-9_]{2,29}$/;
 
-function normalizeEmail(email) {
-  return String(email || "").trim().toLowerCase();
+function normalizeUsername(username) {
+  return String(username || "").trim().toLowerCase();
 }
 
-function validEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-}
-
-function hash(value) {
-  return crypto.createHash("sha256")
-    .update(value)
-    .digest("hex");
-}
-
-function createOtp() {
-  return crypto.randomInt(0, 1000000)
-    .toString()
-    .padStart(6, "0");
+function validUsername(username) {
+  return USERNAME_PATTERN.test(username);
 }
 
 function createToken(userId) {
@@ -50,124 +34,34 @@ function createToken(userId) {
   return `${payload}.${signature}`;
 }
 
-async function requestOtp(email) {
-  email = normalizeEmail(email);
+async function findUserByUsername(username) {
+  username = normalizeUsername(username);
 
-  if (!validEmail(email)) {
-    throw new Error("INVALID_EMAIL");
-  }
-
-  const now = Date.now();
-  const previous = pendingOtps.get(email);
-
-  if (previous && now - previous.createdAt < RESEND_DELAY) {
-    throw new Error("OTP_COOLDOWN");
-  }
-
-  const code = createOtp();
-
-  // ابتدا ایمیل ارسال می‌شود.
-  await emailService.sendOtpEmail(email, code);
-
-  // کد فقط پس از ارسال موفق ثبت می‌شود.
-  pendingOtps.set(email, {
-    codeHash: hash(code),
-    createdAt: now,
-    expiresAt: now + OTP_TTL,
-    attempts: 0
-  });
-
-  return {
-    email,
-    expiresIn: OTP_TTL / 1000,
-    message: "OTP_SENT"
-  };
-}
-
-async function verifyOtp(email, code) {
-  email = normalizeEmail(email);
-  code = String(code || "").trim();
-
-  const record = pendingOtps.get(email);
-
-  if (!record) {
-    throw new Error("OTP_NOT_FOUND");
-  }
-
-  if (Date.now() > record.expiresAt) {
-    pendingOtps.delete(email);
-    throw new Error("OTP_EXPIRED");
-  }
-
-  if (record.attempts >= MAX_ATTEMPTS) {
-    pendingOtps.delete(email);
-    throw new Error("TOO_MANY_ATTEMPTS");
-  }
-
-  record.attempts++;
-
-  const validFormat = /^\d{6}$/.test(code);
-
-  const received = Buffer.from(hash(code));
-  const expected = Buffer.from(record.codeHash);
-
-  const matches =
-    validFormat &&
-    crypto.timingSafeEqual(received, expected);
-
-  if (!matches) {
-    if (record.attempts >= MAX_ATTEMPTS) {
-      pendingOtps.delete(email);
-      throw new Error("TOO_MANY_ATTEMPTS");
-    }
-
-    throw new Error("INVALID_OTP");
-  }
-
-  pendingOtps.delete(email);
-  return true;
-}
-
-async function findUserByEmail(email) {
   const users = await storage.readData("users");
 
   return users.find(
-    user => user.email === normalizeEmail(email)
+    user => user.username === username
   ) || null;
 }
 
-async function registerUser(email, username, displayName) {
-  email = normalizeEmail(email);
-  username = String(username || "").trim().toLowerCase();
-  displayName = String(displayName || "").trim();
+async function registerUser(username) {
+  username = normalizeUsername(username);
 
-  if (!validEmail(email)) {
-    throw new Error("INVALID_EMAIL");
-  }
-
-  if (!/^[a-z0-9_]{3,20}$/.test(username)) {
+  if (!validUsername(username)) {
     throw new Error("INVALID_USERNAME");
   }
 
-  if (displayName.length < 2 || displayName.length > 40) {
-    throw new Error("INVALID_DISPLAY_NAME");
-  }
+  const existingUser = await findUserByUsername(username);
 
-  const users = await storage.readData("users");
-
-  if (users.some(user => user.email === email)) {
-    throw new Error("EMAIL_ALREADY_REGISTERED");
-  }
-
-  if (users.some(user => user.username === username)) {
+  if (existingUser) {
     throw new Error("USERNAME_TAKEN");
   }
 
   const user = {
     id: crypto.randomUUID(),
-    email,
+    email: null,
     username,
-    displayName,
+    displayName: username,
     role: "USER",
     permissions: [],
     blueBadge: false,
@@ -180,19 +74,17 @@ async function registerUser(email, username, displayName) {
   return user;
 }
 
-async function completeLogin(email, code, profile = {}) {
-  email = normalizeEmail(email);
+async function loginWithUsername(username) {
+  username = normalizeUsername(username);
 
-  await verifyOtp(email, code);
+  if (!validUsername(username)) {
+    throw new Error("INVALID_USERNAME");
+  }
 
-  let user = await findUserByEmail(email);
+  let user = await findUserByUsername(username);
 
   if (!user) {
-    user = await registerUser(
-      email,
-      profile.username,
-      profile.displayName
-    );
+    user = await registerUser(username);
   }
 
   if (user.status !== "ACTIVE") {
@@ -215,10 +107,11 @@ async function completeLogin(email, code, profile = {}) {
 }
 
 module.exports = {
-  requestOtp,
-  verifyOtp,
-  findUserByEmail,
+  normalizeUsername,
+  validUsername,
+  findUserByUsername,
   registerUser,
-  completeLogin,
-  normalizeEmail
+  loginWi
+    thUsername,
+  createToken
 };
