@@ -1,20 +1,35 @@
 
 const WebSocket = require("ws");
-const crypto = require("node:crypto");
+const config = require("./config");
+const storage = require("./storage");
 
-const MAX_CONNECTIONS = 200;
-const MAX_MESSAGE_SIZE = 64 * 1024;
 const MAX_RECENT_MESSAGES = 500;
+const DELIVERY_TIMEOUT = 2 * 60 * 1000;
+const RATE_WINDOW = 10 * 1000;
+const RATE_LIMIT = 30;
 
 const onlineUsers = new Map();
 const recentMessages = new Map();
+const pendingDeliveries = new Map();
+const rateLimits = new Map();
 
 let server = null;
 
-function send(socket, data) {
-  if (socket.readyState !== WebSocket.OPEN) return;
+const MAX_CONNECTIONS = config.security.maxConnections;
+const MAX_MESSAGE_SIZE = config.security.maxMessageSize;
+const MAX_TEXT_LENGTH = config.security.maxTextLength;
 
-  socket.send(JSON.stringify(data));
+function send(socket, data) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+
+  try {
+    socket.send(JSON.stringify(data));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function broadcastStatus(userId, online) {
@@ -34,21 +49,59 @@ function removeConnection(userId, socket) {
 
   onlineUsers.delete(userId);
   broadcastStatus(userId, false);
+
+  // پیام‌های تحویل‌نشده را برای تلاش مجدد آزاد می‌کنیم.
+  for (const [key, delivery] of pendingDeliveries) {
+    if (delivery.recipientSocket === socket) {
+      pendingDeliveries.delete(key);
+    }
+  }
 }
 
-function rememberMessage(id) {
-  recentMessages.set(id, Date.now());
+function cleanOldData() {
+  const now = Date.now();
 
-  while (recentMessages.size > MAX_RECENT_MESSAGES) {
-    const oldest = recentMessages.keys().next().value;
-    recentMessages.delete(oldest);
+  for (const [key, delivery] of pendingDeliveries) {
+    if (now - delivery.createdAt > DELIVERY_TIMEOUT) {
+      pendingDeliveries.delete(key);
+    }
   }
+
+  for (const [key, time] of recentMessages) {
+    if (now - time > 24 * 60 * 60 * 1000) {
+      recentMessages.delete(key);
+    }
+  }
+
+  for (const [key, limit] of rateLimits) {
+    if (now - limit.startedAt > RATE_WINDOW * 2) {
+      rateLimits.delete(key);
+    }
+  }
+}
+
+function allowMessage(userId) {
+  const now = Date.now();
+  let limit = rateLimits.get(userId);
+
+  if (!limit || now - limit.startedAt >= RATE_WINDOW) {
+    limit = {
+      startedAt: now,
+      count: 0
+    };
+
+    rateLimits.set(userId, limit);
+  }
+
+  limit.count++;
+
+  return limit.count <= RATE_LIMIT;
 }
 
 function initializeWebSocket(httpServer, authenticate) {
   server = new WebSocket.Server({
     server: httpServer,
-    path: "/ws",
+    path: config.websocket.path,
     maxPayload: MAX_MESSAGE_SIZE
   });
 
@@ -87,20 +140,30 @@ function initializeWebSocket(httpServer, authenticate) {
 
     broadcastStatus(userId, true);
 
-    socket.on("message", raw => {
+    socket.on("message", async raw => {
       let packet;
 
       try {
         packet = JSON.parse(raw.toString());
       } catch {
-        send(socket, { type: "error", code: "INVALID_JSON" });
+        send(socket, {
+          type: "error",
+          code: "INVALID_JSON"
+        });
         return;
       }
 
-      if (!packet || typeof packet !== "object") return;
+      if (!packet || typeof packet !== "object" || Array.isArray(packet)) {
+        return;
+      }
 
       if (packet.type === "message") {
-        handleMessage(userId, socket, packet);
+        await handleMessage(userId, socket, packet);
+        return;
+      }
+
+      if (packet.type === "delivered") {
+        handleDelivery(userId, socket, packet);
         return;
       }
 
@@ -121,29 +184,72 @@ function initializeWebSocket(httpServer, authenticate) {
   return server;
 }
 
-function handleMessage(senderId, socket, packet) {
+async function handleMessage(senderId, socket, packet) {
   const { id, to, content } = packet;
 
   if (
     typeof id !== "string" ||
-    id.length > 100 ||
+    !/^[a-zA-Z0-9_-]{1,100}$/.test(id) ||
     typeof to !== "string" ||
     to.length > 100 ||
+    to === senderId ||
     typeof content !== "string" ||
-    content.length > 16000
+    content.length === 0 ||
+    content.length > MAX_TEXT_LENGTH
   ) {
     send(socket, {
       type: "error",
-      code: "INVALID_MESSAGE"
+      code: "INVALID_MESSAGE",
+      id
     });
     return;
   }
 
-  if (recentMessages.has(id)) {
+  if (!allowMessage(senderId)) {
+    send(socket, {
+      type: "error",
+      code: "RATE_LIMITED",
+      id
+    });
+    return;
+  }
+
+  cleanOldData();
+
+  const key = `${senderId}:${id}`;
+
+  if (recentMessages.has(key)) {
     send(socket, {
       type: "ack",
       id,
+      status: "delivered",
       duplicate: true
+    });
+    return;
+  }
+
+  if (pendingDeliveries.has(key)) {
+    send(socket, {
+      type: "ack",
+      id,
+      status: "pending",
+      duplicate: true
+    });
+    return;
+  }
+
+  // فقط کاربران فعال می‌توانند پیام دریافت کنند.
+  const users = await storage.readData("users");
+
+  const recipientUser = users.find(
+    user => user.id === to && user.status === "ACTIVE"
+  );
+
+  if (!recipientUser) {
+    send(socket, {
+      type: "error",
+      code: "INVALID_RECIPIENT",
+      id
     });
     return;
   }
@@ -159,9 +265,17 @@ function handleMessage(senderId, socket, packet) {
     return;
   }
 
-  rememberMessage(id);
+  const delivery = {
+    senderId,
+    recipientId: to,
+    senderSocket: socket,
+    recipientSocket: recipient,
+    createdAt: Date.now()
+  };
 
-  send(recipient, {
+  pendingDeliveries.set(key, delivery);
+
+  const sent = send(recipient, {
     type: "message",
     id,
     from: senderId,
@@ -169,9 +283,58 @@ function handleMessage(senderId, socket, packet) {
     sentAt: new Date().toISOString()
   });
 
+  if (!sent) {
+    pendingDeliveries.delete(key);
+
+    send(socket, {
+      type: "error",
+      code: "DELIVERY_FAILED",
+      id
+    });
+    return;
+  }
+
   send(socket, {
     type: "ack",
-    id
+    id,
+    status: "pending"
+  });
+}
+
+function handleDelivery(recipientId, socket, packet) {
+  const { id, from } = packet;
+
+  if (
+    typeof id !== "string" ||
+    typeof from !== "string"
+  ) {
+    return;
+  }
+
+  const key = `${from}:${id}`;
+  const delivery = pendingDeliveries.get(key);
+
+  if (!delivery) return;
+
+  if (
+    delivery.recipientId !== recipientId ||
+    delivery.recipientSocket !== socket
+  ) {
+    return;
+  }
+
+  pendingDeliveries.delete(key);
+  recentMessages.set(key, Date.now());
+
+  while (recentMessages.size > MAX_RECENT_MESSAGES) {
+    const oldest = recentMessages.keys().next().value;
+    recentMessages.delete(oldest);
+  }
+
+  send(delivery.senderSocket, {
+    type: "ack",
+    id,
+    status: "delivered"
   });
 }
 
@@ -191,6 +354,9 @@ function shutdownWebSocket() {
   }
 
   server.close();
+  onlineUsers.clear();
+  pendingDeliveries.clear();
+  rateLimits.clear();
 }
 
 module.exports = {
@@ -199,4 +365,3 @@ module.exports = {
   getOnlineCount,
   shutdownWebSocket
 };
-  
