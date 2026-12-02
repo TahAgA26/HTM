@@ -56,5 +56,4 @@ const config = Object.freeze({
   }
 });
 
-module.ex
-  ports = config;
+module.exports = config;
