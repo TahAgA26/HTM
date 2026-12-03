@@ -21,8 +21,11 @@ function checkRateLimit(ip) {
   const now = Date.now();
   let record = ipRequests.get(ip);
 
-  if (!record || now - record.start > WINDOW_MS) {
-    record = { start: now, count: 0 };
+  if (!record || now - record.start >= WINDOW_MS) {
+    record = {
+      start: now,
+      count: 0
+    };
   }
 
   record.count++;
@@ -35,13 +38,16 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = "";
     let size = 0;
+    let rejected = false;
 
     req.on("data", chunk => {
+      if (rejected) return;
+
       size += chunk.length;
 
       if (size > MAX_BODY_SIZE) {
+        rejected = true;
         reject(new Error("BODY_TOO_LARGE"));
-        req.destroy();
         return;
       }
 
@@ -49,6 +55,8 @@ function readBody(req) {
     });
 
     req.on("end", () => {
+      if (rejected) return;
+
       try {
         resolve(JSON.parse(body || "{}"));
       } catch {
@@ -56,15 +64,14 @@ function readBody(req) {
       }
     });
 
-    req.on("error", reject);
+    req.on("error", error => {
+      if (!rejected) reject(error);
+    });
   });
 }
 
 async function handleApi(req, res) {
-  const url = new URL(
-    req.url,
-    "http://localhost"
-  );
+  const url = new URL(req.url, "http://localhost");
 
   if (!url.pathname.startsWith("/api/")) {
     return false;
@@ -77,7 +84,16 @@ async function handleApi(req, res) {
     return true;
   }
 
-  if (!checkRateLimit(req.socket.remoteAddress || "unknown")) {
+  if (url.pathname !== "/api/auth/login") {
+    sendJson(res, 404, {
+      error: "API_NOT_FOUND"
+    });
+    return true;
+  }
+
+  const ip = req.socket.remoteAddress || "unknown";
+
+  if (!checkRateLimit(ip)) {
     sendJson(res, 429, {
       error: "RATE_LIMITED"
     });
@@ -89,85 +105,37 @@ async function handleApi(req, res) {
   try {
     body = await readBody(req);
   } catch (error) {
-    sendJson(
-      res,
-      error.message === "BODY_TOO_LARGE" ? 413 : 400,
-      { error: error.message }
-    );
+    const status =
+      error.message === "BODY_TOO_LARGE" ? 413 : 400;
+
+    sendJson(res, status, {
+      error: error.message === "BODY_TOO_LARGE"
+        ? "BODY_TOO_LARGE"
+        : "INVALID_JSON"
+    });
+
     return true;
   }
 
   try {
-    if (url.pathname === "/api/auth/request-otp") {
-      const result = await auth.requestOtp(body.email);
+    const result = await auth.loginWithUsername(
+      body.username
+    );
 
-      sendJson(res, 200, {
-        success: true,
-        message: result.message,
-        expiresIn: result.expiresIn
-      });
-
-      return true;
-    }
-
-    if (url.pathname === "/api/auth/verify-otp") {
-      const email = auth.normalizeEmail(body.email);
-
-      if (!/^\d{6}$/.test(String(body.code || ""))) {
-        sendJson(res, 400, {
-          error: "INVALID_OTP"
-        });
-        return true;
-      }
-
-      const existingUser = await auth.findUserByEmail(email);
-
-      let profile = {};
-
-      if (!existingUser) {
-        profile = {
-          username: body.username,
-          displayName: body.displayName
-        };
-      }
-
-      const result = await auth.completeLogin(
-        email,
-        body.code,
-        profile
-      );
-
-      sendJson(res, 200, {
-        success: true,
-        token: result.token,
-        expiresIn: result.expiresIn,
-        user: result.user
-      });
-
-      return true;
-    }
-
-    sendJson(res, 404, {
-      error: "API_NOT_FOUND"
+    sendJson(res, 200, {
+      success: true,
+      token: result.token,
+      expiresIn: result.expiresIn,
+      user: result.user
     });
 
     return true;
 
   } catch (error) {
     const knownErrors = {
-      INVALID_EMAIL: 400,
       INVALID_USERNAME: 400,
-      INVALID_DISPLAY_NAME: 400,
-      INVALID_OTP: 401,
-      OTP_NOT_FOUND: 401,
-      OTP_EXPIRED: 401,
-      OTP_COOLDOWN: 429,
-      TOO_MANY_ATTEMPTS: 429,
-      EMAIL_ALREADY_REGISTERED: 409,
       USERNAME_TAKEN: 409,
       ACCOUNT_NOT_ACTIVE: 403,
-      EMAIL_SEND_FAILED: 503,
-      EMAIL_SERVICE_NOT_CONFIGURED: 503,
       TOKEN_SECRET_NOT_CONFIGURED: 503
     };
 
@@ -188,4 +156,3 @@ async function handleApi(req, res) {
 module.exports = {
   handleApi
 };
-    
