@@ -35,9 +35,10 @@ async function sendOtpEmail(email, code) {
   });
 
   if (!response.ok) {
-    const error = await response.text();
-
-    console.error("[HTM Email] Sending failed:", error);
+    console.error(
+      "[HTM Email] Sending failed:",
+      response.status
+    );
 
     throw new Error("EMAIL_SEND_FAILED");
   }
@@ -46,6 +47,5 @@ async function sendOtpEmail(email, code) {
 }
 
 module.exports = {
-  sendO
-  tpEmail
+  sendOtpEmail
 };
