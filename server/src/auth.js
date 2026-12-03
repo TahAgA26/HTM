@@ -111,7 +111,6 @@ module.exports = {
   validUsername,
   findUserByUsername,
   registerUser,
-  loginWi
-    thUsername,
+  loginWithUsername,
   createToken
 };
